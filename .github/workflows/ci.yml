@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned Blood version
+        id: pin
+        run: |
+          ver=$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' package.blood)
+          test -n "$ver"
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood ${{ steps.pin.outputs.version }}
+        run: |
+          ver=${{ steps.pin.outputs.version }}
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$ver/tools/install/install.sh"
+          sh install.sh --version "$ver"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check the toolchain
+        run: |
+          clang --version
+          blood --version
+          blood --version | grep -q "^blood ${{ steps.pin.outputs.version }} "
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check and lint
+        run: |
+          blood check
+          blood lint
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build -o llms-txt-check
+
+      - name: Smoke-test the binary
+        run: |
+          ./llms-txt-check fixtures/valid.txt
+          ./llms-txt-check --json fixtures/valid.txt > report.json
+          grep -q '"ok":true' report.json
+          if ./llms-txt-check fixtures/no_title.txt; then
+            echo "expected a non-zero exit for a file without a title" >&2
+            exit 1
+          fi
