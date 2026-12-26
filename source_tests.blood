@@ -1,0 +1,122 @@
+namespace llmstxt
+
+priv fn issue_codes(issues: Vec<Issue>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in issues { out.push(i.code.clone()) }
+    out
+}
+
+/// Checks a fixture on disk, with a client stub that would fail any request.
+priv fn check_file(path: str) -> Report needs { std.sys.Fs } {
+    provide { http.Client.Stub(.empty()) } { run(Options { target: path.clone() }) }
+}
+
+test "a well-formed file has a title, summary, sections and links" {
+    provide { std.sys.SystemFs } {
+        let rep = check_file("fixtures/valid.txt")
+        assert rep.ok
+        assert rep.issues.is_empty()
+        assert rep.title == "Acme Widgets"
+        assert rep.summary.starts_with("Acme Widgets makes small, fast widgets.")
+        assert rep.sections.len() == 3
+        assert rep.sections[0].name == "Docs" && rep.sections[0].links == 2
+        assert rep.sections[2].name == "Optional" && rep.sections[2].links == 1
+        assert rep.links.len() == 4
+        assert rep.links[0].notes == "Install and run your first widget"
+        assert rep.links[1].section == "Docs" && rep.links[1].line == 10
+        assert exit_code(rep) == 0
+    }
+}
+
+test "a file without a title fails" {
+    provide { std.sys.SystemFs } {
+        let rep = check_file("fixtures/no_title.txt")
+        assert !rep.ok && exit_code(rep) == 1
+        assert issue_codes(rep.issues) == ["summary_before_title", "missing_title"]
+    }
+}
+
+test "list items and text that are not markdown links are reported with their lines" {
+    provide { std.sys.SystemFs } {
+        let rep = check_file("fixtures/bad_links.txt")
+        assert !rep.ok
+        assert issue_codes(rep.issues) == ["not_markdown_link", "not_markdown_link", "empty_link_url", "not_markdown_link", "empty_section"]
+        assert rep.issues[0].line == 8
+        assert rep.issues[0].message.contains("[name](url)")
+        assert rep.issues[1].line == 9
+        assert rep.issues[3].line == 11
+        assert rep.errors == 4 && rep.warnings == 1
+    }
+}
+
+test "missing, empty, binary and HTML files fail" {
+    provide { std.sys.SystemFs } {
+        assert issue_codes(check_file("fixtures/does_not_exist.txt").issues) == ["missing_file"]
+        assert issue_codes(check_file("fixtures/empty.txt").issues) == ["empty_file"]
+        assert issue_codes(check_file("fixtures/binary.txt").issues) == ["not_text"]
+        assert issue_codes(check_file("fixtures/html.txt").issues) == ["html_not_markdown"]
+        for p in ["fixtures/does_not_exist.txt", "fixtures/empty.txt", "fixtures/binary.txt", "fixtures/html.txt"] {
+            assert exit_code(check_file(p)) == 1
+        }
+    }
+}
+
+test "a site's served content type is checked" {
+    let body = std.bytes.of_str("# T\n")
+    for ct in ["text/plain", "text/plain; charset=utf-8", "text/markdown", "TEXT/PLAIN"] {
+        let issues: Vec<Issue> = []
+        let _ = inspect_text(body, ct, true, mut issues)
+        assert issues.is_empty()
+    }
+    let html: Vec<Issue> = []
+    assert inspect_text(body, "text/html", true, mut html).is_none()
+    assert issue_codes(html) == ["html_not_markdown"]
+    let unnamed: Vec<Issue> = []
+    let _ = inspect_text(body, "", true, mut unnamed)
+    assert issue_codes(unnamed) == ["no_content_type"]
+}
+
+test "site URLs map to their llms.txt" {
+    assert llms_url("https://x.test")? == "https://x.test/llms.txt"
+    assert llms_url("https://x.test/")? == "https://x.test/llms.txt"
+    assert llms_url("https://x.test/docs")? == "https://x.test/docs/llms.txt"
+    assert llms_url("https://x.test/docs/?a=1#top")? == "https://x.test/docs/llms.txt"
+    assert llms_url("https://x.test/llms-full.txt")? == "https://x.test/llms-full.txt"
+    assert llms_url("http://127.0.0.1:8080")? == "http://127.0.0.1:8080/llms.txt"
+}
+
+test "link targets resolve against the llms.txt URL" {
+    assert link_target("https://x.test/docs/llms.txt", "https://y.test/a") == .Some("https://y.test/a")
+    assert link_target("https://x.test/docs/llms.txt", "guide.md") == .Some("https://x.test/docs/guide.md")
+    assert link_target("https://x.test/docs/llms.txt", "/top.md") == .Some("https://x.test/top.md")
+    assert link_target("https://x.test/llms.txt", "mailto:a@x.test").is_none()
+    assert link_target("https://x.test/llms.txt", "#top").is_none()
+    assert link_target("", "guide.md").is_none()
+}
+
+test "relative links in a local file are noted, not fetched" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.write_text("llms.txt", "# T\n## Docs\n- [a](guide.md)\n- [b](mailto:a@x.test)\n")?
+        let rep = run(Options { target: "llms.txt", check_links: true })
+        assert rep.ok
+        assert issue_codes(rep.issues) == ["link_not_checked"]
+        assert rep.link_checks.is_empty()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "strict mode fails on warnings" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        std.sys.write_text("llms.txt", "# T\n\nNo sections here.\n")?
+        assert run(Options { target: "llms.txt" }).ok
+        let strict = run(Options { target: "llms.txt", strict: true })
+        assert !strict.ok && exit_code(strict) == 1
+    }
+}
+
+test "a UTF-8 byte order mark is dropped" {
+    let body = std.bytes.of_str("\u{feff}# T\n## Docs\n- [a](https://x.test/a)\n")
+    let issues: Vec<Issue> = []
+    let .Some(text) = inspect_text(body, "", false, mut issues) else { assert false; return }
+    assert parse(text).title == "T" && issues.is_empty()
+}
