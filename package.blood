@@ -1,0 +1,17 @@
+/// llms.txt checker: one binary that validates a site's /llms.txt or a local file.
+Package {
+    name: "llmstxt"
+    version: "0.1.0"
+    toolchain: "0.0.24"
+    entry: "llmstxt.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
