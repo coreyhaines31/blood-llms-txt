@@ -1,0 +1,305 @@
+/// Loads llms.txt from a site or a local file, checks that it is text, and checks its links.
+namespace llmstxt
+
+/// Largest llms.txt the checker reads.
+pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024
+
+/// Largest linked page body the link check's `GET` fallback reads.
+pub const LINK_MAX_BYTES: u64 = 8 * 1024 * 1024
+
+/// What the checker was given and how to fetch.
+@derive(Eq, Show)
+pub struct Options {
+    pub target: str,
+    pub check_links: bool = false,
+    pub strict: bool = false,
+    pub json: bool = false,
+    pub timeout_ms: u64 = 10_000,
+}
+
+/// The result of checking one linked URL.
+@derive(std.Json, Eq, Show)
+pub struct LinkCheck {
+    pub url: str,
+    pub line: u64,
+    pub status: u16,
+    pub ok: bool,
+    pub error: str,
+}
+
+/// Everything the checker found, as printed by the text report and `--json`.
+@derive(std.Json, Eq, Show)
+pub struct Report {
+    pub source: str,
+    pub kind: str,
+    pub url: str,
+    pub status: u16,
+    pub content_type: str,
+    pub ok: bool,
+    pub errors: u64,
+    pub warnings: u64,
+    pub title: str,
+    pub summary: str,
+    pub sections: Vec<Section>,
+    pub links: Vec<Link>,
+    pub links_checked: bool,
+    pub link_checks: Vec<LinkCheck>,
+    pub issues: Vec<Issue>,
+}
+
+/// Whether `target` names a site rather than a local file.
+pub fn is_url(target: str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// The llms.txt URL for a site URL: a URL ending in `.txt` is used as is, otherwise
+/// `llms.txt` is added to its path, so `https://x.test` and `https://x.test/docs/` both work.
+pub fn llms_url(site: str) -> str fails { http.BadUrl } {
+    let u = http.parse_url(site)?
+    let path = u.target.clone()
+    let cut = path.find("?") ?? path.len()
+    path = path[0..cut].clone()
+    let hash = path.find("#") ?? path.len()
+    path = path[0..hash].clone()
+    if path.is_empty() { path = "/" }
+    if !path.ends_with(".txt") {
+        if !path.ends_with("/") { path.push("/") }
+        path.push("llms.txt")
+    }
+    http.url_text(http.Url { scheme: u.scheme, host: u.host.clone(), port: u.port, target: path })
+}
+
+/// `s` with ASCII letters lowercased.
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// Whether the text looks like an HTML page rather than markdown.
+priv fn looks_like_html(text: str) -> bool {
+    let head = text.trim()
+    let start = ascii_lower(head[0..head.floor_char_boundary(std.num.min(head.len(), 64))].clone())
+    start.starts_with("<!doctype html") || start.starts_with("<html") || start.starts_with("<head") || start.starts_with("<body")
+}
+
+/// Checks that `body` is UTF-8 text and not an HTML page, and that a site served it with a
+/// text content type. Answers the text, or `None` when the body is not usable text.
+pub fn inspect_text(body: Vec<u8>, content_type: str, from_site: bool, mut issues: Vec<Issue>) -> Option<str> {
+    for b in body {
+        if b == 0 {
+            issues.push(error("not_text", 0, "The file holds binary data (a NUL byte), not text."))
+            return .None
+        }
+    }
+    let text = std.text.from_utf8(body) catch {
+        std.Malformed { .. } => {
+            issues.push(error("not_text", 0, "The file is not valid UTF-8 text."))
+            return .None
+        },
+    }
+    if text.starts_with("\u{feff}") { text = text[3..text.len()].clone() }
+    let ct = content_type.trim()
+    let base = ascii_lower(ct[0..(ct.find(";") ?? ct.len())].clone().trim())
+    if base == "text/html" || looks_like_html(text) {
+        issues.push(error("html_not_markdown", 0, "The content is an HTML page, not a markdown llms.txt (often a site's fallback page)."))
+        return .None
+    }
+    if from_site {
+        if base.is_empty() {
+            issues.push(warning("no_content_type", 0, "The server sent no Content-Type; use text/plain or text/markdown."))
+        } else if base != "text/plain" && base != "text/markdown" && base != "text/x-markdown" {
+            issues.push(warning("content_type", 0, "The server sent Content-Type \"$ct\"; use text/plain or text/markdown."))
+        }
+    }
+    .Some(text)
+}
+
+/// A short, readable reason for a client failure.
+pub fn describe(err: http.ClientError) -> str {
+    match err {
+        http.ClientError.Request { kind, .. } => match kind {
+            .InvalidUrl { detail } => "invalid URL: $detail",
+            .Insecure => "cleartext http is not allowed",
+            .PrivateAddress { host, .. } => "private address for $host",
+            .Downgrade { target } => "redirect downgrades to $target",
+            .BadRedirect { detail } => "bad redirect: $detail",
+            .TooManyRedirects { max } => "more than $max redirects",
+            .Connect { detail } => "could not connect: $detail",
+            .Dns { host, detail } => "could not resolve $host: $detail",
+            .Tls { detail, .. } => "TLS failed: $detail",
+            .Timeout { .. } => "timed out",
+            .Cancelled => "cancelled",
+            .Transport { detail } => "transport error: $detail",
+            .BodyRead { detail } => "could not read body: $detail",
+            .InvalidHeader { .. } => "invalid request header",
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            .Status => "HTTP $status",
+            .BodyTooLarge { max, .. } => "body larger than $max bytes",
+            .Decode { detail } => "could not decode body: $detail",
+            .Malformed { detail } => "malformed response: $detail",
+        },
+    }
+}
+
+/// A request with the checker's timeout and body limit.
+priv fn request(method: http.Method, url: str, timeout_ms: u64, max_bytes: u64) -> http.ClientRequest {
+    http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms })
+        .with_max_response_bytes(max_bytes)
+}
+
+/// Fetches the llms.txt for `opts.target` into `rep`. Answers the text when there is some to parse.
+priv fn load_url(opts: Options, mut rep: Report) -> Option<str> needs { http.Client } {
+    let url = llms_url(opts.target) catch {
+        http.BadUrl { .. } => {
+            rep.issues.push(error("bad_url", 0, "\"${opts.target}\" is not a valid URL."))
+            return .None
+        },
+    }
+    rep.url = url.clone()
+    let resp = http.execute_with_redirects(request(.Get, url, opts.timeout_ms, MAX_FILE_BYTES), http.RedirectConfig {}) catch {
+        e => {
+            if e is http.ClientError.Response { kind: .BodyTooLarge { .. }, status, .. } {
+                rep.status = status
+                rep.issues.push(error("too_large", 0, "The file is larger than ${MAX_FILE_BYTES} bytes."))
+            } else {
+                rep.issues.push(error("fetch_failed", 0, "Could not fetch $url: ${describe(e)}."))
+            }
+            return .None
+        },
+    }
+    rep.status = resp.status
+    if resp.url.len() > 0 { rep.url = resp.url.clone() }
+    rep.content_type = resp.headers.get("content-type") ?? ""
+    if resp.status == 404 || resp.status == 410 {
+        rep.issues.push(error("missing_file", 0, "No llms.txt at ${rep.url} (HTTP ${resp.status})."))
+        return .None
+    }
+    if resp.status < 200 || resp.status > 299 {
+        rep.issues.push(error("http_status", 0, "Fetching ${rep.url} returned HTTP ${resp.status}."))
+        return .None
+    }
+    inspect_text(resp.body, rep.content_type, true, mut rep.issues)
+}
+
+/// Reads a local llms.txt into `rep`. Answers the text when there is some to parse.
+priv fn load_file(path: str, mut rep: Report) -> Option<str> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        rep.issues.push(error("missing_file", 0, "No file at $path."))
+        return .None
+    }
+    let body = std.sys.Fs.read(path) catch {
+        e => {
+            rep.issues.push(error("read_failed", 0, "Could not read $path: ${std.text.show(e)}."))
+            return .None
+        },
+    }
+    if body.len() > MAX_FILE_BYTES {
+        rep.issues.push(error("too_large", 0, "The file is larger than ${MAX_FILE_BYTES} bytes."))
+        return .None
+    }
+    inspect_text(body, "", false, mut rep.issues)
+}
+
+/// The absolute URL a link points at, or `None` when it cannot be fetched (such as `mailto:`,
+/// or a relative link in a local file).
+pub fn link_target(base: str, url: str) -> Option<str> {
+    if is_url(url) { return .Some(url.clone()) }
+    if base.is_empty() || url.starts_with("#") || url.contains(":") && !url.starts_with("/") { return .None }
+    let b = http.parse_url(base) catch { http.BadUrl { .. } => return .None }
+    let u = http.resolve_location(b, url) ?? return .None
+    .Some(http.url_text(u))
+}
+
+/// Whether `status` is a success.
+priv fn is_success(status: u16) -> bool {
+    status >= 200 && status <= 299
+}
+
+/// Checks one linked URL, following redirects: `HEAD` first, then `GET` when `HEAD` does not
+/// succeed, since some servers refuse or mishandle `HEAD`.
+priv fn probe(url: str, timeout_ms: u64) -> LinkCheck needs { http.Client } {
+    let check = LinkCheck { url: url.clone(), line: 0, status: 0, ok: false, error: "" }
+    let head = try http.execute_with_redirects(request(.Head, url, timeout_ms, 0), http.RedirectConfig {})
+    if head is .Ok(resp) && is_success(resp.status) {
+        check.status = resp.status
+        check.ok = true
+        return check
+    }
+    match try http.execute_with_redirects(request(.Get, url, timeout_ms, LINK_MAX_BYTES), http.RedirectConfig {}) {
+        .Ok(resp) => {
+            check.status = resp.status
+            check.ok = is_success(resp.status)
+        },
+        .Err(e) => {
+            if e is http.ClientError.Response { kind: .BodyTooLarge { .. }, .. } {
+                // The server is sending a body; only its size is over the limit.
+                check.ok = true
+                check.error = "status unknown: body over ${LINK_MAX_BYTES} bytes"
+            } else {
+                check.error = describe(e)
+            }
+        },
+    }
+    check
+}
+
+/// Fetches each distinct link once and records which fail.
+priv fn check_links(opts: Options, mut rep: Report) needs { http.Client } {
+    let seen: Set<str> = Set.new()
+    for link in rep.links {
+        let .Some(target) = link_target(rep.url, link.url) else {
+            if !is_url(link.url) && rep.kind == "file" && !link.url.contains(":") {
+                rep.issues.push(warning("link_not_checked", link.line, "Relative link ${link.url} was not checked; it needs a site URL to resolve against."))
+            }
+            continue
+        }
+        if !seen.insert(target.clone()) { continue }
+        let check = probe(target, opts.timeout_ms)
+        check.line = link.line
+        if !check.ok {
+            let why = if check.error.is_empty() { "HTTP ${check.status}" } else { check.error.clone() }
+            rep.issues.push(error("broken_link", link.line, "Link ${target} failed: $why."))
+        }
+        rep.link_checks.push(check)
+    }
+}
+
+/// The exit status for a finished report.
+pub fn exit_code(rep: Report) -> u8 {
+    if rep.ok { 0 } else { 1 }
+}
+
+/// Runs every check for `opts` and answers the report.
+pub fn run(opts: Options) -> Report needs { http.Client, std.sys.Fs } {
+    let site = is_url(opts.target)
+    let rep = Report {
+        source: opts.target.clone(), kind: if site { "url" } else { "file" }, url: "", status: 0,
+        content_type: "", ok: false, errors: 0, warnings: 0, title: "", summary: "", sections: [],
+        links: [], links_checked: false, link_checks: [], issues: [],
+    }
+    let text = if site { load_url(opts, mut rep) } else { load_file(opts.target, mut rep) }
+    if text is .Some(t) {
+        let parsed = parse(t)
+        rep.title = parsed.title
+        rep.summary = parsed.summary
+        rep.sections = parsed.sections
+        rep.links = parsed.links
+        for i in parsed.issues { rep.issues.push(i.clone()) }
+        if opts.check_links {
+            rep.links_checked = true
+            check_links(opts, mut rep)
+        }
+    }
+    for i in rep.issues {
+        if i.severity == "error" { rep.errors += 1 } else { rep.warnings += 1 }
+    }
+    rep.ok = rep.errors == 0 && (!opts.strict || rep.warnings == 0)
+    rep
+}

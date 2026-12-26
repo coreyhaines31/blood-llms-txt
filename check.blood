@@ -1,0 +1,248 @@
+/// Parses llms.txt text and reports where it departs from the usual shape:
+/// an H1 title, an optional `>` summary, then `##` sections of markdown link lists.
+namespace llmstxt
+
+/// One problem found in the file, its fetch, or its links. `severity` is `"error"` or `"warning"`:
+/// errors make the checker exit non-zero, warnings only do with `--strict`. `line` is 1-based,
+/// `0` for the whole file.
+@derive(std.Json, Eq, Show)
+pub struct Issue {
+    pub severity: str,
+    pub code: str,
+    pub line: u64,
+    pub message: str,
+}
+
+/// One `- [name](url): notes` entry from a section.
+@derive(std.Json, Eq, Show)
+pub struct Link {
+    pub section: str,
+    pub name: str,
+    pub url: str,
+    pub notes: str,
+    pub line: u64,
+}
+
+/// One `##` section and how many links it holds.
+@derive(std.Json, Eq, Show)
+pub struct Section {
+    pub name: str,
+    pub line: u64,
+    pub links: u64,
+}
+
+/// What a parse found: the shape of the file and every issue in it.
+@derive(std.Json, Eq, Show)
+pub struct Parsed {
+    pub title: str,
+    pub summary: str,
+    pub sections: Vec<Section>,
+    pub links: Vec<Link>,
+    pub issues: Vec<Issue>,
+}
+
+/// A markdown link split out of a list item.
+@derive(Eq, Show)
+pub struct MdLink {
+    pub name: str,
+    pub url: str,
+    pub notes: str,
+}
+
+/// Builds an error issue.
+pub fn error(code: str, line: u64, message: str) -> Issue {
+    Issue { severity: "error", code: code.clone(), line, message: message.clone() }
+}
+
+/// Builds a warning issue.
+pub fn warning(code: str, line: u64, message: str) -> Issue {
+    Issue { severity: "warning", code: code.clone(), line, message: message.clone() }
+}
+
+/// Whether `issues` holds at least one error.
+pub fn has_errors(issues: Vec<Issue>) -> bool {
+    for i in issues {
+        if i.severity == "error" { return true }
+    }
+    false
+}
+
+/// The text after a heading marker such as `# ` or `## `, or `None` when `line` is not that heading.
+priv fn heading_text(line: str, marker: str) -> Option<str> {
+    if line == marker.trim() { return .Some("") }
+    if !line.starts_with(marker) { return .None }
+    .Some(line[marker.len()..line.len()].clone().trim())
+}
+
+/// The body of a list item (`- `, `* `, `+ `), or `None` when `line` is not one.
+priv fn list_item(line: str) -> Option<str> {
+    for marker in ["- ", "* ", "+ "] {
+        if line.starts_with(marker) {
+            return .Some(line[2..line.len()].clone().trim())
+        }
+    }
+    if line == "-" || line == "*" || line == "+" { return .Some("") }
+    .None
+}
+
+/// Splits `[name](url)` and an optional `: notes` tail off the start of `item`.
+/// Answers `None` when `item` does not start with a complete markdown link.
+pub fn parse_md_link(item: str) -> Option<MdLink> {
+    if !item.starts_with("[") { return .None }
+    // Find the `]` that closes the link text, allowing nested brackets.
+    let depth: u64 = 0
+    let close: u64 = 0
+    let found = for i in 0..item.len() {
+        let b = item.byte(i)
+        if b == '[' { depth += 1 }
+        if b == ']' {
+            depth -= 1
+            if depth == 0 { close = i; break true }
+        }
+    } else { false }
+    if !found || close + 1 >= item.len() || item.byte(close + 1) != '(' { return .None }
+    // Find the `)` that closes the URL, allowing balanced parentheses inside it.
+    let parens: u64 = 0
+    let end: u64 = 0
+    let closed = for i in (close + 1)..item.len() {
+        let b = item.byte(i)
+        if b == '(' { parens += 1 }
+        if b == ')' {
+            parens -= 1
+            if parens == 0 { end = i; break true }
+        }
+    } else { false }
+    if !closed { return .None }
+    let name = item[1..close].clone().trim()
+    let url = item[(close + 2)..end].clone().trim()
+    if url.starts_with("<") {
+        // An angle-bracket destination may hold spaces: [x](<a b.md> "title").
+        let gt = url.find(">") ?? 0
+        if gt > 0 { url = url[1..gt].clone() }
+    } else {
+        // Drop an optional link title: [x](url "title").
+        let sp = url.find(" ") ?? url.len()
+        url = url[0..sp].clone()
+    }
+    let rest = item[(end + 1)..item.len()].clone().trim()
+    let notes = if rest.starts_with(":") { rest[1..rest.len()].clone().trim() } else { rest }
+    .Some(MdLink { name, url, notes })
+}
+
+/// Whether `s` holds a bare `http://` or `https://` URL.
+priv fn has_bare_url(s: str) -> bool {
+    s.contains("http://") || s.contains("https://")
+}
+
+/// Parses llms.txt `text` and checks its shape.
+pub fn parse(text: str) -> Parsed {
+    let out = Parsed { title: "", summary: "", sections: [], links: [], issues: [] }
+    if text.trim().is_empty() {
+        out.issues.push(error("empty_file", 0, "The file is empty."))
+        return out
+    }
+    let lines = text.lines()
+    let title_line: u64 = 0
+    let first_content: u64 = 0
+    let in_fence = false
+    let in_section = false
+    let seen_summary = false
+    let section_name = ""
+    let current: u64 = 0
+    for idx in 0..lines.len() {
+        let n = idx + 1
+        let raw = lines[idx].clone()
+        let line = if raw.ends_with("\r") { raw[0..(raw.len() - 1)].clone() } else { raw }
+        let t = line.trim()
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence
+            if first_content == 0 { first_content = n }
+            continue
+        }
+        if in_fence { continue }
+        if t.is_empty() { continue }
+        if first_content == 0 { first_content = n }
+
+        if heading_text(t, "# ") is .Some(h1) {
+            if title_line == 0 {
+                title_line = n
+                out.title = h1.clone()
+                if h1.is_empty() {
+                    out.issues.push(error("empty_title", n, "The H1 title has no text."))
+                }
+                if first_content != n {
+                    out.issues.push(warning("title_not_first", n, "The H1 title should be the first line of the file."))
+                }
+            } else {
+                out.issues.push(warning("extra_h1", n, "Only one H1 title is expected; this one is treated as text."))
+            }
+            continue
+        }
+        if heading_text(t, "## ") is .Some(h2) {
+            if h2.is_empty() {
+                out.issues.push(warning("empty_section_name", n, "This section heading has no text."))
+            }
+            in_section = true
+            section_name = h2.clone()
+            out.sections.push(Section { name: h2, line: n, links: 0 })
+            current = out.sections.len() - 1
+            continue
+        }
+        if t.starts_with(">") {
+            if !in_section && !seen_summary && title_line != 0 {
+                seen_summary = true
+                out.summary = t[1..t.len()].clone().trim()
+            } else if !in_section && seen_summary {
+                // A blockquote that runs over several lines continues the summary.
+                out.summary.push(" ")
+                out.summary.push(t[1..t.len()].clone().trim())
+            } else if title_line == 0 {
+                out.issues.push(warning("summary_before_title", n, "The summary blockquote should come after the H1 title."))
+            }
+            continue
+        }
+        if !in_section {
+            // Free text and lists before the first section are allowed details.
+            continue
+        }
+        if t.starts_with("#") {
+            // Deeper headings inside a section are fine.
+            continue
+        }
+        if list_item(t) is .Some(item) {
+            if parse_md_link(item) is .Some(md) {
+                if md.url.is_empty() {
+                    out.issues.push(error("empty_link_url", n, "The link \"${md.name}\" has no URL."))
+                } else if md.name.is_empty() {
+                    out.issues.push(warning("empty_link_name", n, "The link to ${md.url} has no name."))
+                }
+                out.sections[current].links += 1
+                out.links.push(Link { section: section_name.clone(), name: md.name, url: md.url, notes: md.notes, line: n })
+            } else {
+                let hint = if has_bare_url(item) { " Wrap the URL as [name](url)." } else { "" }
+                out.issues.push(error("not_markdown_link", n, "List item is not a markdown link: \"$item\".$hint"))
+            }
+            continue
+        }
+        if has_bare_url(t) {
+            out.issues.push(error("not_markdown_link", n, "Section text has a bare URL; list it as \"- [name](url)\"."))
+        } else {
+            out.issues.push(warning("text_in_section", n, "Section \"$section_name\" has text that is not a link list item."))
+        }
+    }
+    if in_fence {
+        out.issues.push(warning("unclosed_code_fence", 0, "A code fence is never closed, so the rest of the file was skipped."))
+    }
+    if title_line == 0 {
+        out.issues.push(error("missing_title", 0, "The file has no H1 title (a first line like \"# Project name\")."))
+    }
+    if out.sections.is_empty() {
+        out.issues.push(warning("no_sections", 0, "The file has no \"## \" sections of links."))
+    }
+    for s in out.sections {
+        if s.links == 0 {
+            out.issues.push(warning("empty_section", s.line, "Section \"${s.name}\" has no links."))
+        }
+    }
+    out
+}

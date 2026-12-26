@@ -1,0 +1,162 @@
+/// End-to-end checks against a real HTTP server on a loopback port, serving `fixtures/site`.
+namespace llmstxt
+
+/// One canned reply from the test site.
+@derive(Eq, Show)
+priv struct Page {
+    path: str,
+    status: u16,
+    content_type: str,
+    body: str,
+    location: str = "",
+}
+
+/// A tiny site that answers each request from a fixed list of pages, else 404.
+priv layer FixtureSite(move pages: Vec<Page>): http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        if path == "/docs/no-head.md" && req.method() == .Head { return http.Response.text(405, "") }
+        for p in pages {
+            if p.path == path {
+                let resp = http.Response.text(p.status, p.body.clone()).with_content_type(p.content_type)
+                if !p.location.is_empty() { resp = resp.with_header("location", p.location) }
+                return resp
+            }
+        }
+        http.Response.text(404, "not found\n")
+    }
+}
+
+/// Reads a fixture and points its `{{origin}}` placeholders at the test server.
+priv fn fixture(name: str, origin: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("fixtures/$name")?.replace("{{origin}}", origin)
+}
+
+priv fn site_pages(origin: str) -> Vec<Page> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let md = "text/markdown; charset=utf-8"
+    let start = fixture("site/start.md", origin)?
+    let manual = ""
+    while manual.len() <= LINK_MAX_BYTES { manual.push(start) }
+    [
+        Page { path: "/good/llms.txt", status: 200, content_type: "text/plain; charset=utf-8", body: fixture("site/good.txt", origin)? },
+        Page { path: "/broken/llms.txt", status: 200, content_type: md.clone(), body: fixture("site/broken.txt", origin)? },
+        Page { path: "/notitle/llms.txt", status: 200, content_type: md.clone(), body: fixture("no_title.txt", origin)? },
+        Page { path: "/badlinks/llms.txt", status: 200, content_type: md.clone(), body: fixture("bad_links.txt", origin)? },
+        Page { path: "/html/llms.txt", status: 200, content_type: "text/html; charset=utf-8", body: fixture("html.txt", origin)? },
+        Page { path: "/json/llms.txt", status: 200, content_type: "application/json", body: fixture("valid.txt", origin)? },
+        Page { path: "/error/llms.txt", status: 500, content_type: "text/plain", body: "boom\n" },
+        Page { path: "/moved/llms.txt", status: 301, content_type: "text/plain", body: "", location: "$origin/good/llms.txt" },
+        Page { path: "/docs/start.md", status: 200, content_type: md.clone(), body: start.clone() },
+        Page { path: "/docs/api.md", status: 200, content_type: md.clone(), body: start.clone() },
+        Page { path: "/docs/no-head.md", status: 200, content_type: md.clone(), body: start.clone() },
+        Page { path: "/docs/manual.md", status: 200, content_type: md.clone(), body: manual },
+        Page { path: "/good/docs/guide.md", status: 200, content_type: md.clone(), body: start.clone() },
+        Page { path: "/old/start.md", status: 302, content_type: "text/plain", body: "", location: "/docs/start.md" },
+        Page { path: "/docs/error.md", status: 500, content_type: "text/plain", body: "boom\n" },
+    ]
+}
+
+/// The codes of a report's issues, in order.
+priv fn codes(rep: Report) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in rep.issues { out.push(i.code.clone()) }
+    out
+}
+
+priv fn check(target: str, check_links: bool) -> Report needs { http.Client, std.sys.Fs } {
+    run(Options { target: target.clone(), check_links, timeout_ms: 5_000 })
+}
+
+test "checks llms.txt served by a local HTTP server" {
+    provide {
+        std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let listener = http.listen(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let origin = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.sync.Atomic.new(false)
+        let (reports, served): (Vec<Report>, bool) = provide { FixtureSite(site_pages(origin)?) } {
+            scope {
+                let server = fork {
+                    let ok = try {
+                        http.serve_on(listener, http.ServeOptions { tick_ms: .Some(5), drain_ms: 0 }, |_ms: u64| -> http.TickAction {
+                            if stop.load(std.sync.Ordering.Acquire) { .Stop } else { .Continue }
+                        })?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                        e => { dbg(std.text.show(e)); false },
+                    }
+                    ok
+                }
+                let got: Vec<Report> = [
+                    check("$origin/good/", true),
+                    check("$origin/broken/llms.txt", true),
+                    check("$origin/notitle", false),
+                    check("$origin/badlinks/", false),
+                    check("$origin/html/", false),
+                    check("$origin/json/", false),
+                    check("$origin/error/", false),
+                    check("$origin/missing/", false),
+                    check("$origin/moved/", false),
+                ]
+                stop.store(true, std.sync.Ordering.Release)
+                let served = server.join_ok()
+                (got, served)
+            }
+        }
+        assert served
+
+        // A good file with every link reachable, including a redirect, a relative link and a
+        // page larger than the link check reads.
+        let good = reports[0].clone()
+        assert good.ok
+        assert good.status == 200
+        assert good.url == "$origin/good/llms.txt"
+        assert good.title == "Acme Widgets"
+        assert good.summary == "Small, fast widgets."
+        assert good.links.len() == 7
+        assert good.link_checks.len() == 6 // the repeated quick start link is fetched once
+        for c in good.link_checks { assert c.ok }
+        // The large page is fine on HEAD; the picky server is fine on GET.
+        assert good.link_checks[4].url.ends_with("/docs/manual.md") && good.link_checks[4].status == 200
+        assert good.link_checks[5].url.ends_with("/docs/no-head.md") && good.link_checks[5].status == 200
+        assert good.issues.is_empty()
+
+        // A 404, a 500 and a refused connection are each a broken link.
+        let broken = reports[1].clone()
+        assert !broken.ok
+        assert codes(broken) == ["broken_link", "broken_link", "broken_link"]
+        assert broken.link_checks.len() == 4
+        assert broken.link_checks[0].ok
+        assert broken.link_checks[1].status == 404
+        assert broken.link_checks[2].status == 500
+        assert broken.link_checks[3].status == 0 && !broken.link_checks[3].error.is_empty()
+        assert broken.issues[0].line == 6
+
+        assert codes(reports[2]) == ["summary_before_title", "missing_title"]
+        assert codes(reports[3]) == ["not_markdown_link", "not_markdown_link", "empty_link_url", "not_markdown_link", "empty_section"]
+        assert codes(reports[4]) == ["html_not_markdown"]
+        // The right shape with the wrong content type passes with a warning.
+        assert reports[5].ok && codes(reports[5]) == ["content_type"]
+        assert codes(reports[6]) == ["http_status"] && reports[6].status == 500
+        assert codes(reports[7]) == ["missing_file"] && !reports[7].ok
+        // A redirect to the good file is followed.
+        assert reports[8].ok && reports[8].url == "$origin/good/llms.txt"
+    }
+}
+
+test "an unreachable site is reported as a fetch failure" {
+    provide {
+        std.sys.Host, http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let rep = check("http://127.0.0.1:9/", false)
+        assert !rep.ok
+        assert codes(rep) == ["fetch_failed"]
+        assert exit_code(rep) == 1
+    }
+}

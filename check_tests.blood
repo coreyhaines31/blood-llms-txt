@@ -1,0 +1,46 @@
+namespace llmstxt
+
+priv fn codes_of(issues: Vec<Issue>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in issues { out.push(i.code.clone()) }
+    out
+}
+
+test "a markdown link splits into name, url and notes" {
+    let .Some(md) = parse_md_link("[Guide](https://x.test/a.md): How to start") else { assert false; return }
+    assert md.name == "Guide"
+    assert md.url == "https://x.test/a.md"
+    assert md.notes == "How to start"
+}
+
+test "link text and URLs may hold brackets, parentheses and a title" {
+    let .Some(a) = parse_md_link("[The [beta] API](https://x.test/wiki/A_(b)) trailing") else { assert false; return }
+    assert a.name == "The [beta] API"
+    assert a.url == "https://x.test/wiki/A_(b)"
+    assert a.notes == "trailing"
+    let .Some(b) = parse_md_link("[Doc](<https://x.test/a b.md> \"Title\")") else { assert false; return }
+    assert b.url == "https://x.test/a b.md"
+    let .Some(c) = parse_md_link("[Doc](https://x.test/a.md \"Title\")") else { assert false; return }
+    assert c.url == "https://x.test/a.md"
+}
+
+test "text that is not a whole markdown link is refused" {
+    assert parse_md_link("https://x.test/a.md").is_none()
+    assert parse_md_link("[Guide] https://x.test/a.md").is_none()
+    assert parse_md_link("[Guide](https://x.test/a.md").is_none()
+    assert parse_md_link("Guide [x](y)").is_none()
+}
+
+test "shape rules: title position, extra H1, code fences and CRLF" {
+    let late = parse("Intro line\n# Title\n\n## Docs\n- [a](https://x.test/a)\n")
+    assert codes_of(late.issues) == ["title_not_first"]
+    let extra = parse("# One\n# Two\n## Docs\n- [a](https://x.test/a)\n")
+    assert codes_of(extra.issues) == ["extra_h1"]
+    // Lines inside a code fence are not sections or links.
+    let fenced = parse("# T\n## Docs\n- [a](https://x.test/a)\n```\n## Not a section\n- not a link\n```\n")
+    assert fenced.issues.is_empty() && fenced.sections.len() == 1
+    let crlf = parse("# T\r\n\r\n> Sum\r\n\r\n## Docs\r\n- [a](https://x.test/a): n\r\n")
+    assert crlf.issues.is_empty() && crlf.title == "T" && crlf.summary == "Sum" && crlf.links[0].notes == "n"
+    let none = parse("# T\n\nJust prose.\n")
+    assert codes_of(none.issues) == ["no_sections"]
+}

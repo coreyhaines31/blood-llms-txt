@@ -1,0 +1,42 @@
+namespace llmstxt
+
+test "command-line arguments" {
+    let .Check { opts } = parse_args(["--json", "--check-links", "--timeout", "3", "https://x.test"]) else { assert false; return }
+    assert opts.json && opts.check_links && !opts.strict
+    assert opts.timeout_ms == 3000 && opts.target == "https://x.test"
+    let .Check { opts: o2 } = parse_args(["--timeout=20", "--strict", "llms.txt"]) else { assert false; return }
+    assert o2.timeout_ms == 20_000 && o2.strict
+    assert parse_args(["-h"]) == .Help
+    assert parse_args(["--version"]) == .Version
+    assert parse_args([]) is .Usage { .. }
+    assert parse_args(["a", "b"]) is .Usage { .. }
+    assert parse_args(["--nope", "a"]) is .Usage { .. }
+    assert parse_args(["--timeout", "x", "a"]) is .Usage { .. }
+    assert parse_args(["--timeout", "0", "a"]) is .Usage { .. }
+    assert parse_args(["a", "--timeout"]) is .Usage { .. }
+}
+
+test "the text report lists problems and the verdict" {
+    provide { std.sys.SystemFs } {
+        let pass = render_text(check_file("fixtures/valid.txt"))
+        assert pass.contains("Title:    Acme Widgets\n")
+        assert pass.contains("Sections: Docs (2), Examples (1), Optional (1)\n")
+        assert pass.contains("4 links (not fetched; pass --check-links)")
+        assert pass.contains("No problems found.")
+        assert pass.ends_with("Result: PASS (0 errors, 0 warnings)\n")
+        let fail = render_text(check_file("fixtures/bad_links.txt"))
+        assert fail.contains("  error    line 8    not_markdown_link: ")
+        assert fail.contains("  warning  line 13   empty_section: ")
+        assert fail.ends_with("Result: FAIL (4 errors, 1 warning)\n")
+    }
+}
+
+test "the JSON report carries the verdict and issues" {
+    provide { std.sys.SystemFs } {
+        let json = std.json.encode(check_file("fixtures/no_title.txt"))
+        let back = std.json.decode<Report>(json)?
+        assert !back.ok && back.errors == 1 && back.warnings == 1
+        assert back.issues[1].code == "missing_title" && back.issues[1].severity == "error"
+        assert json.contains("\"kind\":\"file\"")
+    }
+}
